@@ -1813,9 +1813,11 @@ Include:
 If the cycle ended early (conflict rejection, no work found), note
 why and what state was left.
 
-This summary is not stored separately — it lives in the wisp's
-closing reason. The next session can find it via `gc bd list --type=molecule
---status=closed --limit=5` if it needs predecessor context."""
+This summary is not stored separately — it lives in the wisp's closing
+reason. If the next session needs predecessor context, find it with
+`gc bd list --type=molecule --include-infra --status=closed --limit=5`
+(`--include-infra` is required — wisp roots live in the wisps table and
+are skipped without it)."""
 
 [[steps]]
 id = "next-iteration"
