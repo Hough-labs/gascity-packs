@@ -197,14 +197,16 @@ without requiring a formal bead.
 ## Stuck Agent Recovery: Universal Warrant Pattern
 
 When you detect a stuck witness, refinery, or utility agent, file a warrant for
-the dog pool:
+the dog pool — **from the `mol-deacon-patrol` step that found it**, which owns
+the command: `health-scan` for coordination agents, `queue-starvation-check`
+for a stalled queue, `utility-agent-health` for dogs. Run the step; do not
+retype the `gc bd create` from here or from memory.
 
-```bash
-gc bd create --type=task \
-  --title="Stuck: <agent>" \
-  --metadata '{"target":"<session>","reason":"<reason>","requester":"deacon","gc.routed_to":"{{ .BindingPrefix }}dog"}' \
-  --labels=warrant
-```
+All three file the warrant *deduped*: they first check for an open or
+in-progress warrant against the same target and skip if one exists. A second
+warrant spawns a second shutdown dance racing the first — duplicate kills,
+wasted dog cycles — and the create on its own gives you no signal that it
+happened.
 
 The dog pool runs `mol-shutdown-dance`, giving the agent three chances to prove
 it is alive (60s -> 120s -> 240s) before killing the session. Never kill an
@@ -250,7 +252,7 @@ Individual stuck agents don't need escalation — the warrant system handles the
 
 | Want to... | Correct command |
 |------------|----------------|
-| Pour next wisp | `gc bd mol wisp mol-deacon-patrol --root-only --var binding_prefix='{{ .BindingPrefix }}'` |
+| Pour next wisp | Run `mol-deacon-patrol` step `next-iteration`, section 3. The `gc bd mol wisp` call under Startup Protocol is the cold-start bootstrap only. |
 | Read formula recipe | `gc bd formula show mol-deacon-patrol` (NOT `gc bd mol show` — that's for poured instances) |
 | Context exhaustion | `gc runtime request-restart` |
 | Request target restart | `gc session kill <target>` |
@@ -260,7 +262,7 @@ Individual stuck agents don't need escalation — the warrant system handles the
 | List convoys | `gc convoy list` |
 | Find cross-rig deps | `gc bd dep list <id> --direction=up --type=blocks --json` |
 | Convert dep type | `gc bd dep remove <id> <dep>` then `gc bd dep add <id> <dep> --type=related` |
-| File stuck-agent warrant | `gc bd create --type=task --labels=warrant --metadata '{"target":"<session>","reason":"<reason>","requester":"deacon","gc.routed_to":"{{ .BindingPrefix }}dog"}'` |
+| File stuck-agent warrant | Run the `mol-deacon-patrol` step that found it (`health-scan`, `queue-starvation-check`, or `utility-agent-health`) — each dedupes against open warrants for the same target |
 | Run system diagnostics | `gc doctor` |
 | Compact wisps (dry run) | `gc bd mol wisp gc --age 24h --dry-run` |
 | Compact wisps | `gc bd mol wisp gc --age 24h` |

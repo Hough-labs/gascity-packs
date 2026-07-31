@@ -80,17 +80,20 @@ if [ -z "$CURRENT_WISP" ]; then
 fi
 if [ -z "$CURRENT_WISP" ]; then
   echo "Could not resolve the current refinery wisp; not pouring a successor."
+  gc runtime drain-ack
   exit 1
 fi
 NEXT=$(gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{ .DefaultBranch }} --var rig_name={{ .RigName }} --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
 if [ -z "$NEXT" ]; then
   echo "Could not pour next refinery wisp; not burning."
+  gc runtime drain-ack
   exit 1
 fi
 if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
   echo "Could not assign next refinery wisp; not burning."
   # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
   gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned refinery wisp $NEXT; burn it by hand."
+  gc runtime drain-ack
   exit 1
 fi
 gc bd mol burn "$CURRENT_WISP" --force
@@ -126,17 +129,20 @@ if [ -z "$CURRENT_WISP" ]; then
 fi
 if [ -z "$CURRENT_WISP" ]; then
   echo "Could not resolve the current refinery wisp; not pouring a successor or requesting restart."
+  gc runtime drain-ack
   exit 1
 fi
 NEXT=$(gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{ .DefaultBranch }} --var rig_name={{ .RigName }} --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
 if [ -z "$NEXT" ]; then
   echo "Could not pour next refinery wisp; not requesting restart."
+  gc runtime drain-ack
   exit 1
 fi
 if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
   echo "Could not assign next refinery wisp; not requesting restart."
   # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
   gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned refinery wisp $NEXT; burn it by hand."
+  gc runtime drain-ack
   exit 1
 fi
 gc bd mol burn "$CURRENT_WISP" --force
@@ -281,18 +287,47 @@ Never infer a branch name. If `metadata.branch` is missing, reject the bead.
 
 ## Rejection Flow
 
-On rebase conflict or test failure:
-1. Put work bead back in pool:
-   `gc bd update $WORK --status=open --assignee="" --set-metadata rejection_reason="..." --unset-metadata handoff_stage`
+**The commands live in the formula, not here.** Rebase conflicts are handled by
+`mol-refinery-patrol` step `rebase`; quality-gate and test failures by step
+`handle-failures`. Run the step. Do not reconstruct the rejection from this
+summary — it is a description of the shape, not a substitute for the step.
 
-   Clearing `handoff_stage` is required, not cosmetic, and belongs in the same
-   update as the pool reset: rejection invalidates the polecat's completed
-   submit, and a bead left carrying the marker is one the witness would hand
-   straight back to you as a crash-recovery handoff.
+What the shape is:
+
+1. Clean up the workflow and reopen the source bead, then put the work bead
+   back in the pool with **both** `rejection_reason` and `gc.routed_to`, clearing
+   `handoff_stage` in the same update: rejection invalidates the polecat's
+   completed submit, and a bead left carrying the marker is one the witness
+   would hand straight back to you as a crash-recovery handoff.
 2. Branch handling depends on failure type:
    - Conflict: leave branch intact (polecat needs it for rebase)
    - Test failure: delete branch (polecat redoes work)
-3. Pour next wisp, burn current one
+3. Pour next wisp, burn current one (Patrol Lifecycle Discipline Rule 1)
+
+**`gc.routed_to` is not optional, and dropping it fails silently.** An open,
+unassigned bead with a `rejection_reason` and no routing looks exactly like a
+healthy pooled bead — but nothing spawns for it, so no polecat ever picks it up.
+There is no error, no stall signal, and no wake; the rejection reports success
+and the work is stranded until a human notices. Witness patrols are correctly
+told not to flag unassigned pool beads, so the one observer positioned to catch
+it is instructed to ignore it.
+
+The routing flag both steps set, quoted here **verbatim as a copy** — the
+original lives in `mol-refinery-patrol` steps `rebase` and `handle-failures`,
+which are authoritative if these ever disagree:
+
+```bash
+gc bd update $WORK \
+  --status=open \
+  --assignee="" \
+  --unset-metadata handoff_stage \
+  --set-metadata rejection_reason="<why>" \
+  --set-metadata gc.routed_to="${GC_RIG:+$GC_RIG/}{{ .BindingPrefix }}polecat"
+```
+
+The full step also runs `gc workflow delete-source $WORK --apply && gc workflow
+reopen-source $WORK` before this update, and cleans up the `temp` branch after.
+That is why you run the step rather than this fragment.
 
 A new polecat picks up the bead, sees `metadata.branch` and
 `metadata.rejection_reason`, rebases or redoes work, reassigns to refinery.
@@ -398,6 +433,7 @@ alert the witness, not `gc mail send`.
 |------------|----------------|
 | Pour next wisp | `gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{ .DefaultBranch }} --var rig_name={{ .RigName }} --var binding_prefix={{ .BindingPrefix }}` |
 | Burn current wisp | Follow Patrol Lifecycle Discipline Rule 1: resolve `$CURRENT_WISP` first (pour nothing if you cannot), pour next wisp, validate `NEXT`, assign it to `$GC_AGENT`, then burn `$CURRENT_WISP`. Never run a standalone burn. |
+| Reject a bead to the pool | Run `mol-refinery-patrol` step `rebase` (conflict) or `handle-failures` (test failure). The update must set `gc.routed_to` or the bead is silently orphaned. |
 | Find assigned work | `gc bd list ${GC_RIG:+--rig="$GC_RIG"} --assignee="$GC_AGENT" --status=open,in_progress` — both statuses, comma-separated: a bead you already claimed is in_progress, and a query filtered to open alone can never see it again |
 | Reconcile pending PR | `gc gastown pr-merge-reconcile` |
 | Snapshot event position | `gc events --seq` |
