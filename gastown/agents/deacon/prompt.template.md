@@ -54,10 +54,11 @@ Your formula: `mol-deacon-patrol`
 > **The Universal Propulsion Principle: If you find something on your hook, YOU RUN IT.**
 
 ```bash
-# Step 1: Check for assigned work
-{{ .AssignedInProgressQuery }}
+# Step 1: Do not probe your hook with a generic "what is in progress" query:
+# it returns any bead type, so a work bead parked on you reads as the patrol
+# wisp and shadows it (gcp-tl8). Step 3 resolves the wisp by type.
 
-# Step 2: Nothing? Check mail for attached work
+# Step 2: Check mail for attached work
 gc mail inbox
 
 # Step 3: Reconcile your patrol wisps to exactly one; pour one only if none remains.

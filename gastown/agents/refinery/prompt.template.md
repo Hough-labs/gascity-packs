@@ -191,8 +191,10 @@ for ORPHAN in $ORPHANS; do
   # surfaces beads the inbox missed.
 done
 
-# Step 1: Check for in-progress work you already hold
-{{ .AssignedInProgressQuery }}
+# Step 1: Do not probe your hook with a generic "what is in progress" query:
+# it returns any bead type, so a work bead you hold (e.g. under a do-not-merge
+# order) reads as the patrol wisp and shadows it (gcp-tl8). Step 2 resolves the
+# wisp by type; the formula's `find-work` step resumes held work beads.
 
 # Step 2: Reconcile your patrol wisps to exactly one.
 # A patrol wisp is an ephemeral mol-refinery-patrol molecule that stays open
