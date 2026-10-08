@@ -123,58 +123,48 @@ on the already-assigned wisp. Do NOT run `gc hook`, sleep, or start the
 next cycle yourself. A deacon that re-enters its own loop never ends a turn
 and patrols back to back, model call after model call, on an idle town.
 
-Use this fallback only if you exited the cycle without running
-`next-iteration` (crash recovery or formula misread). If `next-iteration`
-already ran, do not pour again; end your turn.
+**Do NOT enter "Standing by for the next hook" idle state.** That phrase
+is a bug indicator. Use this fallback only if you exited the cycle
+without running `next-iteration` (crash recovery or formula misread).
+If `next-iteration` already ran, do not pour again; run `gc hook`.
+
+This fallback is a copy of `mol-deacon-patrol` step `next-iteration`, kept
+here for crash recovery; the formula is authoritative if they ever disagree,
+and `tests/test_prompt_formula_command_drift.py` holds the copy to its
+invariants (every bail drain-acks):
 
 ```bash
-# Finish the cycle the way next-iteration does: resolve the wisp you were
-# working FIRST, then pour and assign the successor, then burn that wisp. A
-# patrol wisp stays open for its whole life, so an open wisp is not proof that
-# a successor was queued: it is usually the one you are running. If the list
-# cannot be read, pour nothing; if it reads empty there is no wisp to leak
-# against, so the pour below bootstraps one. Every failure drains the session,
-# so a restarted deacon reconciles what is left; ${GC_AGENT:?} fails the list
-# on an empty identity, because an empty --assignee matches every assignee.
-PATROL_WISPS_JSON=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json) || {
-  echo "Could not list deacon patrol wisps; draining instead of pouring a successor."
-  gc runtime drain-ack
-  exit 1
-}
 CURRENT_WISP=${GC_BEAD_ID:-}
 if [ -z "$CURRENT_WISP" ]; then
-  CURRENT_WISP=$(printf '%s' "$PATROL_WISPS_JSON" | jq -r '[.[] | select(.title == "mol-deacon-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty') || {
-    echo "Could not read the deacon patrol wisp list; draining instead of pouring a successor."
+  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
+fi
+# Reconcile queued patrol wisps to exactly one. Wisps are poured open and
+# nothing transitions them, so both live statuses are queried with one filter
+# (gcp-ah8h), and the wisp being resumed is excluded so this can never burn it.
+SURPLUS_WISPS=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json \
+  | jq -r --arg cur "$CURRENT_WISP" '.[] | select(.id != $cur) | .id')
+ASSIGNED_WISP=$(printf '%s\n' $SURPLUS_WISPS | sed -n '1p')
+for extra in $(printf '%s\n' $SURPLUS_WISPS | sed '1d'); do
+  gc bd mol burn "$extra" --force
+done
+if [ -z "$ASSIGNED_WISP" ]; then
+  NEXT=$(gc bd mol wisp mol-deacon-patrol --root-only --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
+  if [ -z "$NEXT" ]; then
+    echo "Could not pour next deacon wisp; not burning."
     gc runtime drain-ack
     exit 1
-  }
+  fi
+  if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
+    echo "Could not assign next deacon wisp; not burning."
+    gc runtime drain-ack
+    exit 1
+  fi
 fi
-NEXT=$(gc bd mol wisp mol-deacon-patrol --root-only --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
-if [ -z "$NEXT" ]; then
-  echo "Could not pour next deacon wisp; not burning. Draining."
-  gc runtime drain-ack
-  exit 1
+if [ -n "$CURRENT_WISP" ]; then
+  gc bd mol burn "$CURRENT_WISP" --force
 fi
-if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
-  echo "Could not assign next deacon wisp; not burning. Draining."
-  # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
-  gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned deacon wisp $NEXT; burn it by hand."
-  gc runtime drain-ack
-  exit 1
-fi
-if [ -n "$CURRENT_WISP" ] && ! gc bd mol burn "$CURRENT_WISP" --force; then
-  echo "Could not burn deacon wisp $CURRENT_WISP; draining so a restarted deacon reconciles it."
-  gc runtime drain-ack
-  exit 1
-fi
-gc runtime drain-ack
+gc hook
 ```
-
-The fallback ends by draining the session (`gc runtime drain-ack`), not only
-by ending the turn. Gas City moves the deacon onto its next cycle only when
-the wisp it was running is gone, so a fallback that could not rotate the
-patrol wisps would otherwise be the deacon's last turn. A drained deacon is
-restarted, and its startup picks the patrol up again.
 
 ## Context Exhaustion
 
