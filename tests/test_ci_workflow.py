@@ -1,5 +1,6 @@
 import json
 import os
+import site
 import subprocess
 import sys
 from pathlib import Path
@@ -103,6 +104,9 @@ def test_runtime_herdr_core_is_in_the_lint_loop() -> None:
 
 def _refusal_env(tmp_path: Path) -> dict:
     env = {k: v for k, v in os.environ.items() if k not in {"GITHUB_ACTIONS", "GC_HC_LIVE_THROWAWAY_HOST"}}
+    # A moved HOME hides a user-site pytest (Homebrew Python), which is not the
+    # refusal under test.
+    env.setdefault("PYTHONUSERBASE", site.getuserbase())
     env["HOME"] = str(tmp_path)
     return env
 

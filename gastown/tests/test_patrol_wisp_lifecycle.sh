@@ -551,11 +551,11 @@ lifted_legs() {
     counts=$(lift "$asset" "$dir") || fail "could not lift lifecycle blocks from $asset"
     # Behavior first, cardinality last: on a tree that predates a region shape
     # the legs that can run still report what the blocks actually do.
-    for n in $(seq 1 "${counts% *}"); do
+    for ((n = 1; n <= ${counts% *}; n++)); do
         bash -n "$dir/rotate-$n.sh" || fail "$(basename "$asset") rotate region $n does not parse"
         rotate_legs "$dir/rotate-$n.sh" "$(basename "$asset") rotate region $n" "$6" "$7"
     done
-    for n in $(seq 1 "${counts#* }"); do
+    for ((n = 1; n <= ${counts#* }; n++)); do  # not seq: BSD `seq 1 0` counts down
         bash -n "$dir/startup-$n.sh" || fail "$(basename "$asset") startup region $n does not parse"
         startup_legs "$dir/startup-$n.sh" "$(basename "$asset") startup region $n"
     done
