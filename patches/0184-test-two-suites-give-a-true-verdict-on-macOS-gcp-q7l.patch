@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hunter B Hough <git@hough.ink>
+Date: Thu, 24 Dec 2026 00:08:03 -0500
+Subject: [PATCH 184/184] test: two suites give a true verdict on macOS
+ (gcp-q7l9n)
+
+- test_patrol_wisp_lifecycle.sh: BSD `seq 1 0` prints "1 0" instead of nothing,
+  so an asset with no startup region made the suite run a file that does not
+  exist.
+- test_ci_workflow.py: moving HOME hid a user-site pytest, so the test failed on
+  the missing import instead of reaching the refusal it checks.
+
+Both fail on pristine upstream on darwin as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ gastown/tests/test_patrol_wisp_lifecycle.sh | 4 ++--
+ tests/test_ci_workflow.py                   | 4 ++++
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/gastown/tests/test_patrol_wisp_lifecycle.sh b/gastown/tests/test_patrol_wisp_lifecycle.sh
+index 8722496c..8d82d9d5 100755
+--- a/gastown/tests/test_patrol_wisp_lifecycle.sh
++++ b/gastown/tests/test_patrol_wisp_lifecycle.sh
+@@ -551,11 +551,11 @@ lifted_legs() {
+     counts=$(lift "$asset" "$dir") || fail "could not lift lifecycle blocks from $asset"
+     # Behavior first, cardinality last: on a tree that predates a region shape
+     # the legs that can run still report what the blocks actually do.
+-    for n in $(seq 1 "${counts% *}"); do
++    for ((n = 1; n <= ${counts% *}; n++)); do
+         bash -n "$dir/rotate-$n.sh" || fail "$(basename "$asset") rotate region $n does not parse"
+         rotate_legs "$dir/rotate-$n.sh" "$(basename "$asset") rotate region $n" "$6" "$7"
+     done
+-    for n in $(seq 1 "${counts#* }"); do
++    for ((n = 1; n <= ${counts#* }; n++)); do  # not seq: BSD `seq 1 0` counts down
+         bash -n "$dir/startup-$n.sh" || fail "$(basename "$asset") startup region $n does not parse"
+         startup_legs "$dir/startup-$n.sh" "$(basename "$asset") startup region $n"
+     done
+diff --git a/tests/test_ci_workflow.py b/tests/test_ci_workflow.py
+index c16e752b..73072d68 100644
+--- a/tests/test_ci_workflow.py
++++ b/tests/test_ci_workflow.py
+@@ -1,5 +1,6 @@
+ import json
+ import os
++import site
+ import subprocess
+ import sys
+ from pathlib import Path
+@@ -103,6 +104,9 @@ def test_runtime_herdr_core_is_in_the_lint_loop() -> None:
+ 
+ def _refusal_env(tmp_path: Path) -> dict:
+     env = {k: v for k, v in os.environ.items() if k not in {"GITHUB_ACTIONS", "GC_HC_LIVE_THROWAWAY_HOST"}}
++    # A moved HOME hides a user-site pytest (Homebrew Python), which is not the
++    # refusal under test.
++    env.setdefault("PYTHONUSERBASE", site.getuserbase())
+     env["HOME"] = str(tmp_path)
+     return env
+ 
+-- 
+2.54.0 (Apple Git-157)
+

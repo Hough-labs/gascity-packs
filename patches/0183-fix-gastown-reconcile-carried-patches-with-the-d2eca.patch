@@ -1,0 +1,889 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hunter B Hough <git@hough.ink>
+Date: Thu, 24 Dec 2026 00:08:03 -0500
+Subject: [PATCH 183/184] fix(gastown): reconcile carried patches with the
+ d2eca325 baseline (gcp-q7l9n)
+
+Upstream #566, #567, #568 and #595 fix defects this fork had already patched.
+Where both did, upstream's version is kept and only our extra behaviour is
+re-applied:
+
+- Patrol wisps: upstream's resolve-before-pour scripts replace ours in the
+  deacon and refinery prompts, propulsion fragment and formulas. The three
+  lookups only this fork has (merge-push, batch and reject exits) now use the
+  same resolver. Kept from the fork: drain-ack on every refinery-prompt bail,
+  the session-iteration stamp, and no generic in-progress query at patrol
+  startup (gcp-tl8), which a parked work bead could shadow.
+- Witness liveness map: upstream's "closed never displaces live" guard replaces
+  our equivalent. The session-bead leg stays dropped (gcp-dfmw).
+- Refinery duplicate check: ours is kept; upstream's --title-contains still
+  fails open and sees only open bugs.
+- CI: upstream's runtime-herdr-core jobs and live workflow are dropped, as are
+  its two issue-triage label workflows. They need setup-python, hosted runners
+  or a source build of gc, which this fork's runner policy forbids. The herdr
+  pack's unit tests run in scripts/pytest-ci.sh on Linux; they fail on macOS
+  upstream too, so a Mac run says that it skipped them.
+
+Every refinery exit path now also burns a successor it could not assign, and the
+lifecycle suite covers all seven pour sites. docs/fork-patches.md records how to
+replay the stack when one file conflicts at many stops.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .github/workflows/ci.yml                      |   7 +-
+ .github/workflows/remove-needs-triage.yml     |  61 ---------
+ .github/workflows/runtime-herdr-core-live.yml | 120 ------------------
+ .github/workflows/triage-label.yml            |  41 ------
+ docs/fork-patches.md                          |   7 +
+ gastown/agents/deacon/prompt.template.md      |  71 +++++++----
+ gastown/agents/refinery/prompt.template.md    |  45 +++----
+ gastown/formulas/mol-deacon-patrol.toml       |  12 +-
+ gastown/formulas/mol-refinery-patrol.toml     |  56 ++++----
+ gastown/formulas/mol-witness-patrol.toml      |  14 +-
+ gastown/tests/test_gastown_pack_assets.sh     |   9 +-
+ ...test_mol_witness_patrol_orphan_recovery.sh |  15 +--
+ gastown/tests/test_patrol_wisp_lifecycle.sh   |   2 +-
+ gastown/tests/test_refinery_merge_batch.sh    |   4 +-
+ .../tests/test_refinery_restart_cadence.sh    |  10 ++
+ scripts/pytest-ci.sh                          |   9 +-
+ tests/test_ci_workflow.py                     |  38 ++++++
+ 17 files changed, 176 insertions(+), 345 deletions(-)
+ delete mode 100644 .github/workflows/remove-needs-triage.yml
+ delete mode 100644 .github/workflows/runtime-herdr-core-live.yml
+ delete mode 100644 .github/workflows/triage-label.yml
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 9fba694a..86f2bd51 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -121,9 +121,10 @@ jobs:
+       # report-only (continue-on-error) because it tracks an unpinned gc.
+       # GC_BIN comes from the Install Gas City step above (release archive).
+       #
+-      # Upstream's runtime-herdr-core jobs are dropped in this fork: they need
+-      # setup-python (3.9/3.12/3.14), which the self-hosted runner cannot load
+-      # (gcp-gtux). That pack's unit tests still run in the pytest set above.
++      # Upstream's runtime-herdr-core jobs (and its live workflow) are dropped
++      # in this fork: they need setup-python, hosted runners and a source build
++      # of gc, none of which the self-hosted runner allows. The pack's unit
++      # tests still run, in scripts/pytest-ci.sh.
+       - name: Run runtime-cloudflare RPP conformance
+         working-directory: runtime-cloudflare
+         continue-on-error: true
+diff --git a/.github/workflows/remove-needs-triage.yml b/.github/workflows/remove-needs-triage.yml
+deleted file mode 100644
+index dbc5f664..00000000
+--- a/.github/workflows/remove-needs-triage.yml
++++ /dev/null
+@@ -1,61 +0,0 @@
+-name: Remove needs-triage when triaged
+-
+-on:
+-  issues:
+-    types: [labeled]
+-  pull_request_target:
+-    types: [labeled]
+-
+-permissions: {}
+-
+-jobs:
+-  # pull_request_target is safe here because this job never checks out or runs
+-  # pull request code; it only removes labels from the issue/PR metadata.
+-  remove-triage-label:
+-    # Olivia owns label, comment, and inbox removal as one recoverable transaction.
+-    if: github.event.sender.login != 'gascityinc-olivia[bot]'
+-    runs-on: ubuntu-latest
+-    permissions:
+-      issues: write
+-      pull-requests: write
+-    steps:
+-      - name: Remove needs-triage when a non-status label is added
+-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+-        with:
+-          script: |
+-            const added = context.payload.label.name;
+-            if (added.startsWith('status/')) return;
+-
+-            const number = context.issue?.number || context.payload.pull_request?.number;
+-            const target = 'status/needs-triage';
+-
+-            const current = await github.rest.issues.listLabelsOnIssue({
+-              owner: context.repo.owner,
+-              repo: context.repo.repo,
+-              issue_number: number,
+-            });
+-
+-            if (!current.data.some(l => l.name === target)) return;
+-
+-            // The check above narrows a race but cannot close it: adding
+-            // several non-status labels at once fires one `labeled` event
+-            // (and one job) each, and they run concurrently. Every run sees
+-            // the label present here, then all race to remove it. The winner
+-            // gets 204; the losers get 404 "Label does not exist". Treat an
+-            // already-absent label as success so a benign lost race does not
+-            // paint a red X on the PR's checks.
+-            try {
+-              await github.rest.issues.removeLabel({
+-                owner: context.repo.owner,
+-                repo: context.repo.repo,
+-                issue_number: number,
+-                name: target,
+-              });
+-              console.log(`Removed '${target}' from #${number} (triaged with '${added}')`);
+-            } catch (err) {
+-              if (err.status === 404) {
+-                console.log(`'${target}' already absent from #${number} (concurrent removal); nothing to do`);
+-                return;
+-              }
+-              throw err;
+-            }
+diff --git a/.github/workflows/runtime-herdr-core-live.yml b/.github/workflows/runtime-herdr-core-live.yml
+deleted file mode 100644
+index ff2069a7..00000000
+--- a/.github/workflows/runtime-herdr-core-live.yml
++++ /dev/null
+@@ -1,120 +0,0 @@
+-name: runtime-herdr-core live
+-
+-# The live tier of runtime-herdr-core: the pack against the pinned,
+-# sha256-verified herdr-core (assets/hc-pin.json), on throwaway GitHub-hosted
+-# runners only. It SIGKILLs hc holders and holder cgroups on purpose, so it
+-# never runs anywhere else: the harness refuses unless GITHUB_ACTIONS=true.
+-#
+-# Two placement lanes: plain (the core gets a scratch runtime directory, so
+-# hc places nothing in systemd units) and systemd (a real user manager,
+-# started with lingering, so hc places the core and holders in hc-serve-* and
+-# hc-hold-* units). A runner that cannot provide a user manager fails the
+-# systemd lane loudly; it never passes as a plain run.
+-#
+-# Not a required check while it settles: nightly, on demand, and on pull
+-# requests that change the workflow or the live tier itself.
+-
+-on:
+-  schedule:
+-    - cron: "41 5 * * *"
+-  workflow_dispatch:
+-  pull_request:
+-    branches: [main]
+-    paths:
+-      - .github/workflows/runtime-herdr-core-live.yml
+-      - runtime-herdr-core/tests/live/**
+-
+-permissions:
+-  contents: read
+-
+-# One group per trigger, so a manual dispatch never cancels a nightly run (nor
+-# the reverse); only a newer push to the same pull request cancels its run.
+-concurrency:
+-  group: runtime-herdr-core-live-${{ github.event_name }}-${{ github.ref }}
+-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+-
+-jobs:
+-  live:
+-    name: herdr-core live (${{ matrix.lane }})
+-    runs-on: ubuntu-24.04
+-    timeout-minutes: 60
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        lane: [plain, systemd]
+-    defaults:
+-      run:
+-        working-directory: runtime-herdr-core
+-    env:
+-      GC_HC_LIVE: "1"
+-      GC_HC_LIVE_LANE: ${{ matrix.lane }}
+-      # The gascity commit the fake-hc conformance job in ci.yml pins.
+-      GASCITY_PIN: f5302d1dcfd5c0f903c05188c4be679435cfbdff
+-    steps:
+-      - name: Check out repository
+-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+-        with:
+-          persist-credentials: false
+-
+-      - name: Set up Python
+-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+-        with:
+-          python-version: "3.12.16"
+-
+-      - name: Install pinned test tools
+-        run: python -m pip install pytest==8.4.2
+-
+-      - name: Set up Go
+-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+-        with:
+-          go-version-file: slack-full/adapter/go.mod
+-          cache: false
+-
+-      - name: Build gc at the pinned gascity commit
+-        run: |
+-          go install "github.com/gastownhall/gascity/cmd/gc@${GASCITY_PIN}"
+-          echo "GC_HC_LIVE_GC_BIN=$(go env GOPATH)/bin/gc" >> "$GITHUB_ENV"
+-
+-      - name: Start a systemd user manager
+-        if: matrix.lane == 'systemd'
+-        run: |
+-          uid="$(id -u)"
+-          run_dir="/run/user/$uid"
+-          state="missing"
+-          if ! sudo loginctl enable-linger "$USER"; then
+-            state="enable-linger failed"
+-          else
+-            for _ in $(seq 1 60); do
+-              if [ -S "$run_dir/systemd/private" ]; then break; fi
+-              sleep 1
+-            done
+-            if [ -S "$run_dir/systemd/private" ]; then
+-              state="$(XDG_RUNTIME_DIR="$run_dir" timeout 60 systemctl --user is-system-running --wait 2>&1)" || true
+-            fi
+-          fi
+-          case "$state" in
+-            running|degraded) ;;
+-            *)
+-              {
+-                echo "### herdr-core live: systemd lane NOT exercised"
+-                echo
+-                echo "This runner provides no systemd user manager (state: \`$state\`)."
+-                echo "The systemd placement of hc's core and holders was not tested."
+-              } >> "$GITHUB_STEP_SUMMARY"
+-              echo "::error::systemd lane: no user manager on this runner (state: $state)"
+-              exit 1
+-              ;;
+-          esac
+-          echo "XDG_RUNTIME_DIR=$run_dir" >> "$GITHUB_ENV"
+-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$run_dir/bus" >> "$GITHUB_ENV"
+-
+-      # The pack's own install path: the release manifest must agree with the
+-      # pin and the archive's sha256 must equal the pin's before anything is
+-      # written. Nothing is downloaded any other way.
+-      - name: Fetch the pinned herdr-core
+-        run: |
+-          hc="$(python tests/live/fetch_hc.py "$RUNNER_TEMP/herdr-core")"
+-          echo "GC_HC_LIVE_BIN=$hc" >> "$GITHUB_ENV"
+-
+-      - name: Live suites
+-        run: python -m pytest tests/live -v -rs -p no:cacheprovider
+diff --git a/.github/workflows/triage-label.yml b/.github/workflows/triage-label.yml
+deleted file mode 100644
+index 99c8807f..00000000
+--- a/.github/workflows/triage-label.yml
++++ /dev/null
+@@ -1,41 +0,0 @@
+-name: Auto-label new issues and PRs
+-
+-on:
+-  issues:
+-    types: [opened, reopened]
+-  pull_request_target:
+-    types: [opened, reopened, ready_for_review]
+-
+-permissions: {}
+-
+-jobs:
+-  # pull_request_target is safe here because this job never checks out or runs
+-  # pull request code; it only labels the issue/PR from event metadata.
+-  add-triage-label:
+-    runs-on: ubuntu-latest
+-    permissions:
+-      issues: write
+-      pull-requests: write
+-    steps:
+-      - name: Add needs-triage label
+-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+-        with:
+-          script: |
+-            const pullRequest = context.payload.pull_request;
+-            if (pullRequest?.draft) {
+-              console.log(`Skipping draft PR #${pullRequest.number}`);
+-              return;
+-            }
+-
+-            const number = context.issue?.number || pullRequest?.number;
+-            if (!number) {
+-              core.setFailed('Unable to determine issue or PR number');
+-              return;
+-            }
+-
+-            await github.rest.issues.addLabels({
+-              owner: context.repo.owner,
+-              repo: context.repo.repo,
+-              issue_number: number,
+-              labels: ['status/needs-triage']
+-            });
+diff --git a/docs/fork-patches.md b/docs/fork-patches.md
+index e94ef31e..92c66a61 100644
+--- a/docs/fork-patches.md
++++ b/docs/fork-patches.md
+@@ -154,6 +154,13 @@ make check-patches REV=<commit-ish>
+    `git am --abort` and reset to the PRE-upgrade tip, not to `BASELINE`: the
+    reset left `integration` at bare upstream and the script's tmpdir copy of
+    `patches/` is already gone.
++   When a file conflicts at many stops (the refinery formula did, 20 times, at
++   the d2eca325 upgrade), do not hand-resolve every stop. Replay preferring the
++   patch side, resolve the final tree once from a real three-way merge
++   (`git merge --no-commit <new-baseline>` on the old tip), and land the
++   difference as one reconcile commit. The merge also cross-checks the replay.
++   Every commit is GPG-signed at about a second each, so run the replay in the
++   background and never under a timeout: a kill mid-pick loses the commit message.
+ 5. **When upstream already fixed what a patch fixes, drop the patch.** A patch
+    that only conflicts is adapted; a patch whose defect upstream fixed is
+    skipped (`git am --skip`) or removed from history afterwards, never
+diff --git a/gastown/agents/deacon/prompt.template.md b/gastown/agents/deacon/prompt.template.md
+index da6bced2..7f1d71a3 100644
+--- a/gastown/agents/deacon/prompt.template.md
++++ b/gastown/agents/deacon/prompt.template.md
+@@ -123,10 +123,9 @@ on the already-assigned wisp. Do NOT run `gc hook`, sleep, or start the
+ next cycle yourself. A deacon that re-enters its own loop never ends a turn
+ and patrols back to back, model call after model call, on an idle town.
+ 
+-**Do NOT enter "Standing by for the next hook" idle state.** That phrase
+-is a bug indicator. Use this fallback only if you exited the cycle
+-without running `next-iteration` (crash recovery or formula misread).
+-If `next-iteration` already ran, do not pour again; run `gc hook`.
++Use this fallback only if you exited the cycle without running
++`next-iteration` (crash recovery or formula misread). If `next-iteration`
++already ran, do not pour again; end your turn.
+ 
+ This fallback is a copy of `mol-deacon-patrol` step `next-iteration`, kept
+ here for crash recovery; the formula is authoritative if they ever disagree,
+@@ -134,38 +133,54 @@ and `tests/test_prompt_formula_command_drift.py` holds the copy to its
+ invariants (every bail drain-acks):
+ 
+ ```bash
++# Finish the cycle the way next-iteration does: resolve the wisp you were
++# working FIRST, then pour and assign the successor, then burn that wisp. A
++# patrol wisp stays open for its whole life, so an open wisp is not proof that
++# a successor was queued: it is usually the one you are running. If the list
++# cannot be read, pour nothing; if it reads empty there is no wisp to leak
++# against, so the pour below bootstraps one. Every failure drains the session,
++# so a restarted deacon reconciles what is left; ${GC_AGENT:?} fails the list
++# on an empty identity, because an empty --assignee matches every assignee.
++PATROL_WISPS_JSON=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json) || {
++  echo "Could not list deacon patrol wisps; draining instead of pouring a successor."
++  gc runtime drain-ack
++  exit 1
++}
+ CURRENT_WISP=${GC_BEAD_ID:-}
+ if [ -z "$CURRENT_WISP" ]; then
+-  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
+-fi
+-# Reconcile queued patrol wisps to exactly one. Wisps are poured open and
+-# nothing transitions them, so both live statuses are queried with one filter
+-# (gcp-ah8h), and the wisp being resumed is excluded so this can never burn it.
+-SURPLUS_WISPS=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json \
+-  | jq -r --arg cur "$CURRENT_WISP" '.[] | select(.id != $cur) | .id')
+-ASSIGNED_WISP=$(printf '%s\n' $SURPLUS_WISPS | sed -n '1p')
+-for extra in $(printf '%s\n' $SURPLUS_WISPS | sed '1d'); do
+-  gc bd mol burn "$extra" --force
+-done
+-if [ -z "$ASSIGNED_WISP" ]; then
+-  NEXT=$(gc bd mol wisp mol-deacon-patrol --root-only --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
+-  if [ -z "$NEXT" ]; then
+-    echo "Could not pour next deacon wisp; not burning."
++  CURRENT_WISP=$(printf '%s' "$PATROL_WISPS_JSON" | jq -r '[.[] | select(.title == "mol-deacon-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty') || {
++    echo "Could not read the deacon patrol wisp list; draining instead of pouring a successor."
+     gc runtime drain-ack
+     exit 1
+-  fi
+-  if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
+-    echo "Could not assign next deacon wisp; not burning."
+-    gc runtime drain-ack
+-    exit 1
+-  fi
++  }
+ fi
+-if [ -n "$CURRENT_WISP" ]; then
+-  gc bd mol burn "$CURRENT_WISP" --force
++NEXT=$(gc bd mol wisp mol-deacon-patrol --root-only --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
++if [ -z "$NEXT" ]; then
++  echo "Could not pour next deacon wisp; not burning. Draining."
++  gc runtime drain-ack
++  exit 1
++fi
++if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
++  echo "Could not assign next deacon wisp; not burning. Draining."
++  # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
++  gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned deacon wisp $NEXT; burn it by hand."
++  gc runtime drain-ack
++  exit 1
+ fi
+-gc hook
++if [ -n "$CURRENT_WISP" ] && ! gc bd mol burn "$CURRENT_WISP" --force; then
++  echo "Could not burn deacon wisp $CURRENT_WISP; draining so a restarted deacon reconciles it."
++  gc runtime drain-ack
++  exit 1
++fi
++gc runtime drain-ack
+ ```
+ 
++The fallback ends by draining the session (`gc runtime drain-ack`), not only
++by ending the turn. Gas City moves the deacon onto its next cycle only when
++the wisp it was running is gone, so a fallback that could not rotate the
++patrol wisps would otherwise be the deacon's last turn. A drained deacon is
++restarted, and its startup picks the patrol up again.
++
+ ## Context Exhaustion
+ 
+ If your context is filling up during patrol:
+diff --git a/gastown/agents/refinery/prompt.template.md b/gastown/agents/refinery/prompt.template.md
+index 22139519..2399a2d5 100644
+--- a/gastown/agents/refinery/prompt.template.md
++++ b/gastown/agents/refinery/prompt.template.md
+@@ -67,6 +67,20 @@ external observers (witness, mayor) only catch on a slow patrol cycle.
+ 
+ ### 1. ALWAYS pour the next wisp before burning the current one
+ 
++**The pour-and-burn command lives in `mol-refinery-patrol` step
++`next-iteration`, section 2.** Run it from there. It resolves the current wisp,
++pours the next one, fails closed if the pour or the assignment fails
++(drain-acking before it exits, so the reconciler can recycle the session), and
++only then burns the current wisp. Retyping it from memory is how the ordering
++and the failure handling get lost.
++
++The same block appears in the rejection paths of steps `rebase` and
++`handle-failures` — those copies are the formula's own and stay in sync with it.
++
++For crash recovery the block is copied below; the formula is authoritative if
++they ever disagree, and `tests/test_prompt_formula_command_drift.py` holds the
++copy to its invariants (every bail drain-acks):
++
+ Resolve the current wisp FIRST, and pour nothing if you cannot name it.
+ `$GC_BEAD_ID` is not set in a patrol session, and a patrol wisp stays `open`
+ for its whole life (assigning it does not claim it), so the lookup covers
+@@ -99,35 +113,6 @@ fi
+ gc bd mol burn "$CURRENT_WISP" --force
+ ```
+ 
+-For crash recovery the block is copied below; the formula is authoritative if
+-they ever disagree, and `tests/test_prompt_formula_command_drift.py` holds the
+-copy to its invariants (every bail drain-acks):
+-
+-```bash
+-CURRENT_WISP=${GC_BEAD_ID:-}
+-if [ -z "$CURRENT_WISP" ]; then
+-  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
+-fi
+-NEXT=$(gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{ .DefaultBranch }} --var rig_name={{ .RigName }} --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
+-if [ -z "$NEXT" ]; then
+-  echo "Could not pour next refinery wisp; not burning."
+-  gc runtime drain-ack
+-  exit 1
+-fi
+-if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
+-  echo "Could not assign next refinery wisp; not burning."
+-  gc runtime drain-ack
+-  exit 1
+-fi
+-if [ -n "$CURRENT_WISP" ]; then
+-  gc bd mol burn "$CURRENT_WISP" --force
+-else
+-  echo "Could not resolve current wisp; not burning."
+-  gc runtime drain-ack
+-  exit 1
+-fi
+-```
+-
+ **This rule applies UNCONDITIONALLY, including when:**
+ 
+ - The merge-queue scan returned zero beads at this wisp's scan time.
+@@ -481,7 +466,7 @@ alert the witness, not `gc mail send`.
+ 
+ | Want to... | Correct command |
+ |------------|----------------|
+-| Pour next wisp | `gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{ .DefaultBranch }} --var rig_name={{ .RigName }} --var binding_prefix={{ .BindingPrefix }}` |
++| Pour next wisp | Run `mol-refinery-patrol` step `next-iteration`, section 2. The bare `gc bd mol wisp` call under Startup is the cold-start bootstrap only — it skips the validate/assign/burn ordering. |
+ | Burn current wisp | Follow Patrol Lifecycle Discipline Rule 1: resolve `$CURRENT_WISP` first (pour nothing if you cannot), pour next wisp, validate `NEXT`, assign it to `$GC_AGENT`, then burn `$CURRENT_WISP`. Never run a standalone burn. |
+ | Reject a bead to the pool | Run `mol-refinery-patrol` step `rebase` (conflict) or `handle-failures` (test failure). The update must set `gc.routed_to` or the bead is silently orphaned. |
+ | Find work | Run `mol-refinery-patrol` step `find-work`. It scans assigned work AND `gc.routed_to=<self>` with no assignee, claiming the latter under `$GC_AGENT`; a one-line copy of only the assignee half is how routed work went unseen for hours (gcp-mi9t). Never `--status=open` alone either — an `in_progress` bead with a branch is merge work, and an open-only scan hides it forever (gcp-s14g). |
+diff --git a/gastown/formulas/mol-deacon-patrol.toml b/gastown/formulas/mol-deacon-patrol.toml
+index 7945dee2..5026928b 100644
+--- a/gastown/formulas/mol-deacon-patrol.toml
++++ b/gastown/formulas/mol-deacon-patrol.toml
+@@ -929,11 +929,11 @@ Write exactly:
+ ```
+ IDLE: no work, exiting turn.
+ ```
+-Then stop immediately. Do NOT sleep, call ScheduleWakeup, or use Monitor.
+-Nothing restarts this session on an idle interval. The deacon is a
+-mode="always" named session, and gc refuses any sleep policy on one. The
+-controller stops it after the agent's idle_timeout (1h; gc may defer that
+-while the session holds assigned work) and starts a fresh one at once.
+-The next wisp is already assigned and the restarted session resumes from it.
++Then stop immediately. Do NOT sleep, call ScheduleWakeup, use Monitor, or
++run `gc hook` to start the next cycle yourself: re-entering the loop from
++inside this turn is a busy loop that never ends a turn. Ending the turn is
++the only pacing between cycles; no sleep or idle-timeout policy paces an
++always-on deacon. Gas City restarts this session on the already-assigned
++successor wisp on a later pass, and the restarted session resumes from it.
+ 
+ **Exit criteria:** Next wisp poured and assigned, this wisp burned, turn ended with IDLE signal."""
+diff --git a/gastown/formulas/mol-refinery-patrol.toml b/gastown/formulas/mol-refinery-patrol.toml
+index 1e4a5c34..cc23956b 100644
+--- a/gastown/formulas/mol-refinery-patrol.toml
++++ b/gastown/formulas/mol-refinery-patrol.toml
+@@ -176,9 +176,9 @@ conversation has already completed and prints exactly one verdict line:
+ # exactly when the conversation is reset, and keeps it across a resume wake, so
+ # a wisp stamped under another epoch was poured by an earlier conversation and
+ # this one has completed none yet.
+-CURRENT_WISP=${GC_BEAD_ID:-}
+-if [ -z "$CURRENT_WISP" ]; then
+-  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
++CADENCE_WISP=${GC_BEAD_ID:-}
++if [ -z "$CADENCE_WISP" ]; then
++  CADENCE_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
+ fi
+ CADENCE_N="{{restart_after_iterations}}"
+ case "$CADENCE_N" in
+@@ -192,10 +192,10 @@ if [ "$CADENCE_N" -eq 0 ]; then
+   echo "restart cadence: off (restart_after_iterations=0)"
+ elif [ -z "$CADENCE_EPOCH" ]; then
+   echo "restart cadence: off (GC_CONTINUATION_EPOCH is unset, so this conversation cannot be told from the last)"
+-elif [ -z "$CURRENT_WISP" ]; then
++elif [ -z "$CADENCE_WISP" ]; then
+   echo "restart cadence: off (could not resolve the current refinery wisp)"
+-elif ! CADENCE_JSON=$(gc bd show "$CURRENT_WISP" --json 2>/dev/null); then
+-  echo "restart cadence: off (could not read $CURRENT_WISP)"
++elif ! CADENCE_JSON=$(gc bd show "$CADENCE_WISP" --json 2>/dev/null); then
++  echo "restart cadence: off (could not read $CADENCE_WISP)"
+ else
+   CADENCE_STAMPED_EPOCH=$(printf '%s' "$CADENCE_JSON" | jq -r '.[0].metadata.session_epoch // empty' 2>/dev/null)
+   CADENCE_K=$(printf '%s' "$CADENCE_JSON" | jq -r '.[0].metadata.session_iterations // empty' 2>/dev/null)
+@@ -706,11 +706,10 @@ a rebase conflict does, then close this step:
+ ```bash
+ CURRENT_WISP=${GC_BEAD_ID:-}
+ if [ -z "$CURRENT_WISP" ]; then
+-  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
++  CURRENT_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
+ fi
+ if [ -z "$CURRENT_WISP" ]; then
+-  echo "ERROR: could not resolve the current refinery wisp: GC_BEAD_ID is unset and no open/in_progress patrol wisp is assigned to $GC_AGENT."
+-  echo "ERROR: refusing to continue. With CURRENT_WISP empty this cycle would pour a successor and never burn the wisp it is running, leaking one wisp every cycle, while every command still exits 0."
++  echo "Could not resolve the current refinery wisp; not pouring a successor."
+   gc runtime drain-ack
+   exit 1
+ fi
+@@ -744,17 +743,13 @@ if [ -n "${GC_CONTINUATION_EPOCH:-}" ]; then
+ fi
+ if ! gc bd update "$NEXT" "$@"; then
+   echo "Could not assign next refinery wisp; not burning."
++  # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
++  gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned refinery wisp $NEXT; burn it by hand."
+   gc runtime drain-ack
+   exit 1
+ fi
+ # --- session-iteration-stamp:end ---
+-if [ -n "$CURRENT_WISP" ]; then
+-  gc bd mol burn "$CURRENT_WISP" --force
+-else
+-  echo "ERROR: could not resolve the current refinery wisp; not burning. The patrol loop cannot advance — this wisp leaks and no successor runs."
+-  gc runtime drain-ack
+-  exit 1
+-fi
++gc bd mol burn "$CURRENT_WISP" --force
+ ```
+ Otherwise close this step and proceed to rebase, whatever the verdicts. `stack` takes the batch as the block
+ left it.
+@@ -914,7 +909,12 @@ Target: $TARGET"
+   # bead must not end the merge lane.
+   CURRENT_WISP=${GC_BEAD_ID:-}
+   if [ -z "$CURRENT_WISP" ]; then
+-    CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
++    CURRENT_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
++  fi
++  if [ -z "$CURRENT_WISP" ]; then
++    echo "Could not resolve the current refinery wisp; not pouring a successor."
++    gc runtime drain-ack
++    exit 1
+   fi
+   NEXT=$(gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{target_branch}} --var rig_name={{rig_name}} --var binding_prefix={{binding_prefix}} --json | jq -r '.new_epic_id // empty')
+   if [ -z "$NEXT" ]; then
+@@ -952,13 +952,7 @@ Target: $TARGET"
+     exit 1
+   fi
+   # --- session-iteration-stamp:end ---
+-  if [ -n "$CURRENT_WISP" ]; then
+-    gc bd mol burn "$CURRENT_WISP" --force
+-  else
+-    echo "Could not resolve current wisp; not burning."
+-    gc runtime drain-ack
+-    exit 1
+-  fi
++  gc bd mol burn "$CURRENT_WISP" --force
+   gc runtime drain-ack
+   exit 1
+ fi
+@@ -1436,13 +1430,7 @@ fi
+        exit 1
+      fi
+      # --- session-iteration-stamp:end ---
+-     if [ -n "$CURRENT_WISP" ]; then
+-       gc bd mol burn "$CURRENT_WISP" --force
+-     else
+-       echo "ERROR: could not resolve the current refinery wisp; not burning. The patrol loop cannot advance — this wisp leaks and no successor runs."
+-       gc runtime drain-ack
+-       exit 1
+-     fi
++     gc bd mol burn "$CURRENT_WISP" --force
+      # --- handle-failures-pour:end ---
+      ```
+    - Close this step after the current wisp is burned.
+@@ -1502,7 +1490,7 @@ fi
+      at its exit 1, and to every red when it printed `known-red did not run in
+      step 0`.
+    - Check for duplicates FIRST, and run the whole block — the check has to
+-     fail closed. `gc bd list` has no `--search` flag; it exits non-zero with
++     fail closed. The list verb has no search flag; it exits non-zero with
+      `unknown flag: --search`, which piped to jq yields empty output that reads
+      exactly like "no duplicate exists". That is how one pre-existing failure
+      becomes ten identical open bug beads. `gc bd search` is the verb that
+@@ -1665,7 +1653,7 @@ case "$MP_STATUS" in
+     [ "$POUR_TARGET" = "<none>" ] && POUR_TARGET=""
+     CURRENT_WISP=${GC_BEAD_ID:-}
+     if [ -z "$CURRENT_WISP" ]; then
+-      CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
++      CURRENT_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
+     fi
+     if [ -z "$CURRENT_WISP" ]; then
+       echo "ERROR: could not resolve the current refinery wisp; not burning. The patrol loop cannot advance — this wisp leaks and no successor runs."
+@@ -1703,6 +1691,8 @@ case "$MP_STATUS" in
+     fi
+     if ! gc bd update "$NEXT" "$@"; then
+       echo "Could not assign next refinery wisp; not burning."
++      # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
++      gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned refinery wisp $NEXT; burn it by hand."
+       gc runtime drain-ack
+       exit 1
+     fi
+diff --git a/gastown/formulas/mol-witness-patrol.toml b/gastown/formulas/mol-witness-patrol.toml
+index 34a34a8a..a37f127d 100644
+--- a/gastown/formulas/mol-witness-patrol.toml
++++ b/gastown/formulas/mol-witness-patrol.toml
+@@ -204,13 +204,19 @@ a NEW session with a different ID — the old one never comes back.
+      `session_name`, `alias`, and `agent_name` — the exact identifier forms
+      an assignee may take.
+ 
++   `--state=all` also lists closed sessions, newest first, and a closed row
++   (`closed: true`, or `state: "closed"` alone) keeps the alias, agent_name
++   and name its session had. So `add` sets a key only while it is absent or
++   `"closed"`: a closed row never displaces a live owner, and an identifier
++   held only by closed sessions still resolves to `closed`.
++
+    Stream the roster JSON through a temp file, never `--argjson` on argv: on a
+    busy city the session `command` fields are large and overflow ARG_MAX
+    (`argument list too long: jq`). Build the map through this function rather
+    than inline — Step 2a re-runs it per orphan candidate, and a single
+    definition is what stops the pre-destruction re-check from drifting away
+    from this classification: same roster read, same identifier forms, same
+-   last-write-wins tie-break on duplicate identifiers.
++   rule for duplicate identifiers.
+    ```bash
+    build_liveness_map() {
+      # Stamp the watermark BEFORE the snapshot. Everything touched from this
+@@ -236,10 +242,8 @@ a NEW session with a different ID — the old one never comes back.
+          # overwrite a live one for the same key, or row order decides liveness.
+          def add($m; $key; $state; $closed):
+            if (($key // "") | length) == 0 then $m
+-           else (if $closed then "closed" else ($state // "") end) as $new
+-             | if $new == "closed" and (($m[$key] // "closed") != "closed") then $m
+-               else $m + {($key): $new}
+-               end
++           elif ($m | has($key)) and $m[$key] != "closed" then $m
++           else $m + {($key): (if $closed then "closed" else ($state // "") end)}
+            end;
+          reduce ($sessions[0].sessions // [])[] as $s ({};
+              add(.; $s.id;         $s.state; ($s.closed // false))
+diff --git a/gastown/tests/test_gastown_pack_assets.sh b/gastown/tests/test_gastown_pack_assets.sh
+index 484a7635..af44568c 100755
+--- a/gastown/tests/test_gastown_pack_assets.sh
++++ b/gastown/tests/test_gastown_pack_assets.sh
+@@ -1395,14 +1395,19 @@ test_idle_exit_promises_no_session_sleep_restart() {
+         fail "gcp-hnhg: a session_sleep restart is promised, but gc rejects a sleep policy on mode=\"always\" sessions at config load; name the idle_timeout restart instead:
+ $hits"
+ 
+-    for formula in mol-deacon-patrol mol-witness-patrol mol-refinery-patrol; do
++    # Upstream #568 owns the deacon's wording: ending the turn is its only pacing.
++    count="$(grep -cF 'no sleep or idle-timeout policy paces an' "$GASTOWN/formulas/mol-deacon-patrol.toml" || true)"
++    [[ "$count" -eq 1 ]] ||
++        fail "gcp-hnhg: mol-deacon-patrol.toml must say exactly once that no sleep or idle-timeout policy paces the deacon (found $count)"
++
++    for formula in mol-witness-patrol mol-refinery-patrol; do
+         path="$GASTOWN/formulas/$formula.toml"
+         count="$(grep -cF 'Nothing restarts this session on an idle interval' "$path" || true)"
+         [[ "$count" -eq 1 ]] ||
+             fail "gcp-hnhg: $formula.toml must state exactly once that nothing restarts the session on an idle interval (found $count)"
+     done
+ 
+-    for formula in mol-deacon-patrol mol-witness-patrol; do
++    for formula in mol-witness-patrol; do
+         path="$GASTOWN/formulas/$formula.toml"
+         count="$(grep -cF 'mode="always" named session, and gc refuses any sleep policy on one' "$path" || true)"
+         [[ "$count" -eq 1 ]] ||
+diff --git a/gastown/tests/test_mol_witness_patrol_orphan_recovery.sh b/gastown/tests/test_mol_witness_patrol_orphan_recovery.sh
+index 655fecaa..49fa4d8c 100755
+--- a/gastown/tests/test_mol_witness_patrol_orphan_recovery.sh
++++ b/gastown/tests/test_mol_witness_patrol_orphan_recovery.sh
+@@ -292,8 +292,8 @@ test_live_assignee_with_older_closed_namesake_is_not_orphaned() {
+ }
+ 
+ test_live_assignee_listed_after_its_closed_namesake_is_not_orphaned() {
+-    # Row order is not a contract (the bead leg and older API builds list
+-    # closed rows first), so a closed row must lose to a live one in either
++    # Row order is not a contract (older API builds list closed rows
++    # first), so a closed row must lose to a live one in either
+     # order: a guard that let the first write win would fail here.
+     set_roster "{\"sessions\":[$CLOSED_POLECAT,$OLDER_CLOSED_POLECAT,$LIVE_POLECAT]}"
+     run_verdict "rig/polecat-a" "rig/polecat-a" OLD
+@@ -308,16 +308,6 @@ test_live_assignee_with_closed_namesake_without_closed_flag_is_not_orphaned() {
+     assert_verdict false "a closed namesake that carries only state \"closed\""
+ }
+ 
+-test_closed_session_bead_does_not_orphan_a_live_named_identity() {
+-    # A closed session bead keeps its configured_named_identity, and
+-    # `gc bd list --all` lists it after the open one.
+-    set_roster '{"sessions":[{"id":"crew-30","name":"rig/alice","alias":"rig/alice","state":"active","closed":false}]}'
+-    printf '%s' '[{"id":"crew-30","status":"open","metadata":{"configured_named_identity":"rig/alice","state":"active"}},{"id":"crew-29","status":"closed","metadata":{"configured_named_identity":"rig/alice","state":"drained"}}]' >"$GC_SESSION_BEADS_JSON"
+-    run_verdict "rig/alice" "rig/alice" OLD
+-    printf '[]' >"$GC_SESSION_BEADS_JSON"
+-    assert_verdict false "a closed session bead listed after the live one"
+-}
+-
+ test_assignee_held_only_by_closed_sessions_is_still_orphaned() {
+     # Positive control: an owner whose every session is closed is gone, and
+     # its work must still be recovered.
+@@ -560,7 +550,6 @@ test_reassigned_bead_skips
+ test_live_assignee_with_older_closed_namesake_is_not_orphaned
+ test_live_assignee_listed_after_its_closed_namesake_is_not_orphaned
+ test_live_assignee_with_closed_namesake_without_closed_flag_is_not_orphaned
+-test_closed_session_bead_does_not_orphan_a_live_named_identity
+ test_assignee_held_only_by_closed_sessions_is_still_orphaned
+ test_merge_commit_landing_reads_as_on_main
+ test_rebased_landing_reads_as_on_main
+diff --git a/gastown/tests/test_patrol_wisp_lifecycle.sh b/gastown/tests/test_patrol_wisp_lifecycle.sh
+index eb82217d..8722496c 100755
+--- a/gastown/tests/test_patrol_wisp_lifecycle.sh
++++ b/gastown/tests/test_patrol_wisp_lifecycle.sh
+@@ -581,7 +581,7 @@ write_gc_stub
+ for GC_APPENDS_INFRA in 0 1; do
+     tier=$([ "$GC_APPENDS_INFRA" = 1 ] && echo "gc appends --include-infra" || echo "bd tier rule")
+     run_leg "refinery formula exit paths ($tier)" lifted_legs \
+-        "$GASTOWN/formulas/mol-refinery-patrol.toml" mol-refinery-patrol testrig/refinery 6 0 strict drain
++        "$GASTOWN/formulas/mol-refinery-patrol.toml" mol-refinery-patrol testrig/refinery 7 0 strict drain
+     run_leg "refinery prompt lifecycle + startup ($tier)" lifted_legs \
+         "$GASTOWN/agents/refinery/prompt.template.md" mol-refinery-patrol testrig/refinery 2 1 strict plain
+     run_leg "deacon formula next-iteration ($tier)" lifted_legs \
+diff --git a/gastown/tests/test_refinery_merge_batch.sh b/gastown/tests/test_refinery_merge_batch.sh
+index 1c52b023..609d0a03 100755
+--- a/gastown/tests/test_refinery_merge_batch.sh
++++ b/gastown/tests/test_refinery_merge_batch.sh
+@@ -84,7 +84,9 @@ edit_bead() {
+ # verb; the fixture is that rig's.
+ if [ "${1:-}" = bd ] && [ "${2:-}" = --rig ]; then
+     [ "${3:-}" = "$GC_STUB_RIG" ] || unexpected
+-    set -- bd "${@:4}"
++    verb=$1
++    shift 3
++    set -- "$verb" "$@"
+ fi
+ case "${1:-}" in
+ bd)
+diff --git a/gastown/tests/test_refinery_restart_cadence.sh b/gastown/tests/test_refinery_restart_cadence.sh
+index da431c9e..cdcaf0ac 100755
+--- a/gastown/tests/test_refinery_restart_cadence.sh
++++ b/gastown/tests/test_refinery_restart_cadence.sh
+@@ -204,6 +204,11 @@ case "$verb" in
+         [ -z "${GC_STUB_UPDATE_FAIL:-}" ] || exit 1
+         exec python3 "$GC_STUB_STORE" update "$GC_STUB_FIXTURE" "$@"
+         ;;
++    mol)
++        # Only a burn, the reclaim of a successor that could not be assigned.
++        [ "${1:-}" = burn ] || { echo "stub gc: unmodelled subcommand: mol ${1:-}" >&2; exit 64; }
++        echo "${2:-}" >>"$GC_STUB_DRAINS.burns"
++        ;;
+     *) echo "stub gc: unmodelled subcommand: $verb" >&2; exit 64 ;;
+ esac
+ STUB
+@@ -309,6 +314,7 @@ run_block() {
+     local file="$1" epoch="${2:--}"
+     shift 2 || shift $#
+     : >"$TMP/drains.log"
++    : >"$TMP/drains.log.burns"
+     local -a env_args=(
+         PATH="$TMP/bin:$PATH"
+         GC_STUB_FIXTURE="$TMP/fixture.json"
+@@ -486,6 +492,10 @@ test_stamp_failed_assign_drains_and_stops() {
+     [ "$RUN_CODE" -eq 1 ] || fail "a failed assignment must exit 1, got $RUN_CODE"
+     grep -q 'not burning' "$TMP/run.log" || fail "a failed assignment must say it is not burning"
+     [ -s "$TMP/drains.log" ] || fail "a failed assignment must drain-ack before exiting"
++    # No assignee query can find an unassigned successor again, so it is burned
++    # by id; the wisp still running must survive.
++    [ "$(cat "$TMP/drains.log.burns" 2>/dev/null)" = "$NEXT" ] ||
++        fail "a failed assignment must burn exactly NEXT, burned: $(cat "$TMP/drains.log.burns" 2>/dev/null)"
+ }
+ 
+ TMP=$(mktemp -d "${TMPDIR:-/tmp}/gastown-restart-cadence.XXXXXX") || exit 1
+diff --git a/scripts/pytest-ci.sh b/scripts/pytest-ci.sh
+index 18907c33..7043e742 100755
+--- a/scripts/pytest-ci.sh
++++ b/scripts/pytest-ci.sh
+@@ -9,4 +9,11 @@
+ #        Extra arguments pass through to pytest, e.g. --collect-only.
+ set -euo pipefail
+ cd "$(dirname "$0")/.."
+-exec python3 -m pytest tests contributing-to-gascity/tests gascity/tests discord/tests github/tests oversight-rig/tests slack-full/tests slack-channel/tests pr-pipeline/tests profiler/tests gauntlet-tdd/tests -q "$@"
++# runtime-herdr-core supervises Linux process trees; its unit tier fails on macOS
++# upstream too. CI (Linux) runs it; a local gate on a Mac says that it did not.
++linux_only=(runtime-herdr-core/tests/unit runtime-herdr-core/soak/tests)
++if [ "$(uname -s)" != Linux ]; then
++    echo "pytest-ci: NOT RUN on $(uname -s): ${linux_only[*]} (Linux only)" >&2
++    linux_only=()
++fi
++exec python3 -m pytest tests contributing-to-gascity/tests gascity/tests discord/tests github/tests oversight-rig/tests slack-full/tests slack-channel/tests pr-pipeline/tests profiler/tests gauntlet-tdd/tests ${linux_only[@]+"${linux_only[@]}"} -q "$@"
+diff --git a/tests/test_ci_workflow.py b/tests/test_ci_workflow.py
+index 23425cb5..c16e752b 100644
+--- a/tests/test_ci_workflow.py
++++ b/tests/test_ci_workflow.py
+@@ -87,3 +87,41 @@ def test_python_pack_tests_run_through_one_script() -> None:
+     assert "python3 -m pytest tests contributing-to-gascity/tests" in script.read_text(
+         encoding="utf-8"
+     ), "scripts/pytest-ci.sh no longer holds the pytest list"
++
++
++def test_runtime_herdr_core_is_in_the_lint_loop() -> None:
++    workflow = yaml.safe_load(
++        REPO_ROOT.joinpath(".github", "workflows", "ci.yml").read_text(encoding="utf-8")
++    )
++    steps = {step.get("name"): step for step in workflow["jobs"]["check"]["steps"]}
++    loop = steps["Lint and exercise shared role prompt composition"]["run"]
++    packs = loop.split("for pack in", 1)[1].split("; do", 1)[0].replace("\\", " ").split()
++    assert "runtime-herdr-core" in packs, f"gc lint loop: {packs}"
++
++
++# --- runtime-herdr-core live tier -------------------------------------------------
++
++def _refusal_env(tmp_path: Path) -> dict:
++    env = {k: v for k, v in os.environ.items() if k not in {"GITHUB_ACTIONS", "GC_HC_LIVE_THROWAWAY_HOST"}}
++    env["HOME"] = str(tmp_path)
++    return env
++
++
++LIVE_DIR = REPO_ROOT / "runtime-herdr-core" / "tests" / "live"
++
++
++def test_live_tier_refuses_outside_ci(tmp_path: Path) -> None:
++    env = _refusal_env(tmp_path)
++    fetched = subprocess.run(
++        [sys.executable, str(LIVE_DIR / "fetch_hc.py"), str(tmp_path / "hc")],
++        env=env, capture_output=True, text=True, timeout=60, check=False,
++    )
++    assert fetched.returncode == 2 and "refuses to run" in fetched.stderr, fetched.stderr
++    assert not (tmp_path / "hc").exists()
++    env["GC_HC_LIVE"] = "1"
++    suites = subprocess.run(
++        [sys.executable, "-m", "pytest", str(LIVE_DIR), "-q", "-p", "no:cacheprovider"],
++        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120, check=False,
++    )
++    assert suites.returncode == 2, suites.stdout + suites.stderr
++    assert "refuses to run" in suites.stdout + suites.stderr
+-- 
+2.54.0 (Apple Git-157)
+
