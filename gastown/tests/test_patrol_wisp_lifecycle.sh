@@ -581,7 +581,7 @@ write_gc_stub
 for GC_APPENDS_INFRA in 0 1; do
     tier=$([ "$GC_APPENDS_INFRA" = 1 ] && echo "gc appends --include-infra" || echo "bd tier rule")
     run_leg "refinery formula exit paths ($tier)" lifted_legs \
-        "$GASTOWN/formulas/mol-refinery-patrol.toml" mol-refinery-patrol testrig/refinery 6 0 strict drain
+        "$GASTOWN/formulas/mol-refinery-patrol.toml" mol-refinery-patrol testrig/refinery 7 0 strict drain
     run_leg "refinery prompt lifecycle + startup ($tier)" lifted_legs \
         "$GASTOWN/agents/refinery/prompt.template.md" mol-refinery-patrol testrig/refinery 2 1 strict plain
     run_leg "deacon formula next-iteration ($tier)" lifted_legs \

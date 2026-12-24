@@ -204,6 +204,11 @@ case "$verb" in
         [ -z "${GC_STUB_UPDATE_FAIL:-}" ] || exit 1
         exec python3 "$GC_STUB_STORE" update "$GC_STUB_FIXTURE" "$@"
         ;;
+    mol)
+        # Only a burn, the reclaim of a successor that could not be assigned.
+        [ "${1:-}" = burn ] || { echo "stub gc: unmodelled subcommand: mol ${1:-}" >&2; exit 64; }
+        echo "${2:-}" >>"$GC_STUB_DRAINS.burns"
+        ;;
     *) echo "stub gc: unmodelled subcommand: $verb" >&2; exit 64 ;;
 esac
 STUB
@@ -309,6 +314,7 @@ run_block() {
     local file="$1" epoch="${2:--}"
     shift 2 || shift $#
     : >"$TMP/drains.log"
+    : >"$TMP/drains.log.burns"
     local -a env_args=(
         PATH="$TMP/bin:$PATH"
         GC_STUB_FIXTURE="$TMP/fixture.json"
@@ -486,6 +492,10 @@ test_stamp_failed_assign_drains_and_stops() {
     [ "$RUN_CODE" -eq 1 ] || fail "a failed assignment must exit 1, got $RUN_CODE"
     grep -q 'not burning' "$TMP/run.log" || fail "a failed assignment must say it is not burning"
     [ -s "$TMP/drains.log" ] || fail "a failed assignment must drain-ack before exiting"
+    # No assignee query can find an unassigned successor again, so it is burned
+    # by id; the wisp still running must survive.
+    [ "$(cat "$TMP/drains.log.burns" 2>/dev/null)" = "$NEXT" ] ||
+        fail "a failed assignment must burn exactly NEXT, burned: $(cat "$TMP/drains.log.burns" 2>/dev/null)"
 }
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/gastown-restart-cadence.XXXXXX") || exit 1

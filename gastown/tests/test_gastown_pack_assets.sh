@@ -1395,14 +1395,19 @@ test_idle_exit_promises_no_session_sleep_restart() {
         fail "gcp-hnhg: a session_sleep restart is promised, but gc rejects a sleep policy on mode=\"always\" sessions at config load; name the idle_timeout restart instead:
 $hits"
 
-    for formula in mol-deacon-patrol mol-witness-patrol mol-refinery-patrol; do
+    # Upstream #568 owns the deacon's wording: ending the turn is its only pacing.
+    count="$(grep -cF 'no sleep or idle-timeout policy paces an' "$GASTOWN/formulas/mol-deacon-patrol.toml" || true)"
+    [[ "$count" -eq 1 ]] ||
+        fail "gcp-hnhg: mol-deacon-patrol.toml must say exactly once that no sleep or idle-timeout policy paces the deacon (found $count)"
+
+    for formula in mol-witness-patrol mol-refinery-patrol; do
         path="$GASTOWN/formulas/$formula.toml"
         count="$(grep -cF 'Nothing restarts this session on an idle interval' "$path" || true)"
         [[ "$count" -eq 1 ]] ||
             fail "gcp-hnhg: $formula.toml must state exactly once that nothing restarts the session on an idle interval (found $count)"
     done
 
-    for formula in mol-deacon-patrol mol-witness-patrol; do
+    for formula in mol-witness-patrol; do
         path="$GASTOWN/formulas/$formula.toml"
         count="$(grep -cF 'mode="always" named session, and gc refuses any sleep policy on one' "$path" || true)"
         [[ "$count" -eq 1 ]] ||

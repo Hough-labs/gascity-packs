@@ -67,6 +67,20 @@ external observers (witness, mayor) only catch on a slow patrol cycle.
 
 ### 1. ALWAYS pour the next wisp before burning the current one
 
+**The pour-and-burn command lives in `mol-refinery-patrol` step
+`next-iteration`, section 2.** Run it from there. It resolves the current wisp,
+pours the next one, fails closed if the pour or the assignment fails
+(drain-acking before it exits, so the reconciler can recycle the session), and
+only then burns the current wisp. Retyping it from memory is how the ordering
+and the failure handling get lost.
+
+The same block appears in the rejection paths of steps `rebase` and
+`handle-failures` — those copies are the formula's own and stay in sync with it.
+
+For crash recovery the block is copied below; the formula is authoritative if
+they ever disagree, and `tests/test_prompt_formula_command_drift.py` holds the
+copy to its invariants (every bail drain-acks):
+
 Resolve the current wisp FIRST, and pour nothing if you cannot name it.
 `$GC_BEAD_ID` is not set in a patrol session, and a patrol wisp stays `open`
 for its whole life (assigning it does not claim it), so the lookup covers
@@ -97,35 +111,6 @@ if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
   exit 1
 fi
 gc bd mol burn "$CURRENT_WISP" --force
-```
-
-For crash recovery the block is copied below; the formula is authoritative if
-they ever disagree, and `tests/test_prompt_formula_command_drift.py` holds the
-copy to its invariants (every bail drain-acks):
-
-```bash
-CURRENT_WISP=${GC_BEAD_ID:-}
-if [ -z "$CURRENT_WISP" ]; then
-  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
-fi
-NEXT=$(gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{ .DefaultBranch }} --var rig_name={{ .RigName }} --var binding_prefix={{ .BindingPrefix }} --json | jq -r '.new_epic_id // empty')
-if [ -z "$NEXT" ]; then
-  echo "Could not pour next refinery wisp; not burning."
-  gc runtime drain-ack
-  exit 1
-fi
-if ! gc bd update "$NEXT" --assignee="$GC_AGENT"; then
-  echo "Could not assign next refinery wisp; not burning."
-  gc runtime drain-ack
-  exit 1
-fi
-if [ -n "$CURRENT_WISP" ]; then
-  gc bd mol burn "$CURRENT_WISP" --force
-else
-  echo "Could not resolve current wisp; not burning."
-  gc runtime drain-ack
-  exit 1
-fi
 ```
 
 **This rule applies UNCONDITIONALLY, including when:**
@@ -481,7 +466,7 @@ alert the witness, not `gc mail send`.
 
 | Want to... | Correct command |
 |------------|----------------|
-| Pour next wisp | `gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{ .DefaultBranch }} --var rig_name={{ .RigName }} --var binding_prefix={{ .BindingPrefix }}` |
+| Pour next wisp | Run `mol-refinery-patrol` step `next-iteration`, section 2. The bare `gc bd mol wisp` call under Startup is the cold-start bootstrap only — it skips the validate/assign/burn ordering. |
 | Burn current wisp | Follow Patrol Lifecycle Discipline Rule 1: resolve `$CURRENT_WISP` first (pour nothing if you cannot), pour next wisp, validate `NEXT`, assign it to `$GC_AGENT`, then burn `$CURRENT_WISP`. Never run a standalone burn. |
 | Reject a bead to the pool | Run `mol-refinery-patrol` step `rebase` (conflict) or `handle-failures` (test failure). The update must set `gc.routed_to` or the bead is silently orphaned. |
 | Find work | Run `mol-refinery-patrol` step `find-work`. It scans assigned work AND `gc.routed_to=<self>` with no assignee, claiming the latter under `$GC_AGENT`; a one-line copy of only the assignee half is how routed work went unseen for hours (gcp-mi9t). Never `--status=open` alone either — an `in_progress` bead with a branch is merge work, and an open-only scan hides it forever (gcp-s14g). |

@@ -176,9 +176,9 @@ conversation has already completed and prints exactly one verdict line:
 # exactly when the conversation is reset, and keeps it across a resume wake, so
 # a wisp stamped under another epoch was poured by an earlier conversation and
 # this one has completed none yet.
-CURRENT_WISP=${GC_BEAD_ID:-}
-if [ -z "$CURRENT_WISP" ]; then
-  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
+CADENCE_WISP=${GC_BEAD_ID:-}
+if [ -z "$CADENCE_WISP" ]; then
+  CADENCE_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
 fi
 CADENCE_N="{{restart_after_iterations}}"
 case "$CADENCE_N" in
@@ -192,10 +192,10 @@ if [ "$CADENCE_N" -eq 0 ]; then
   echo "restart cadence: off (restart_after_iterations=0)"
 elif [ -z "$CADENCE_EPOCH" ]; then
   echo "restart cadence: off (GC_CONTINUATION_EPOCH is unset, so this conversation cannot be told from the last)"
-elif [ -z "$CURRENT_WISP" ]; then
+elif [ -z "$CADENCE_WISP" ]; then
   echo "restart cadence: off (could not resolve the current refinery wisp)"
-elif ! CADENCE_JSON=$(gc bd show "$CURRENT_WISP" --json 2>/dev/null); then
-  echo "restart cadence: off (could not read $CURRENT_WISP)"
+elif ! CADENCE_JSON=$(gc bd show "$CADENCE_WISP" --json 2>/dev/null); then
+  echo "restart cadence: off (could not read $CADENCE_WISP)"
 else
   CADENCE_STAMPED_EPOCH=$(printf '%s' "$CADENCE_JSON" | jq -r '.[0].metadata.session_epoch // empty' 2>/dev/null)
   CADENCE_K=$(printf '%s' "$CADENCE_JSON" | jq -r '.[0].metadata.session_iterations // empty' 2>/dev/null)
@@ -706,11 +706,10 @@ a rebase conflict does, then close this step:
 ```bash
 CURRENT_WISP=${GC_BEAD_ID:-}
 if [ -z "$CURRENT_WISP" ]; then
-  CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
+  CURRENT_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
 fi
 if [ -z "$CURRENT_WISP" ]; then
-  echo "ERROR: could not resolve the current refinery wisp: GC_BEAD_ID is unset and no open/in_progress patrol wisp is assigned to $GC_AGENT."
-  echo "ERROR: refusing to continue. With CURRENT_WISP empty this cycle would pour a successor and never burn the wisp it is running, leaking one wisp every cycle, while every command still exits 0."
+  echo "Could not resolve the current refinery wisp; not pouring a successor."
   gc runtime drain-ack
   exit 1
 fi
@@ -744,17 +743,13 @@ if [ -n "${GC_CONTINUATION_EPOCH:-}" ]; then
 fi
 if ! gc bd update "$NEXT" "$@"; then
   echo "Could not assign next refinery wisp; not burning."
+  # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
+  gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned refinery wisp $NEXT; burn it by hand."
   gc runtime drain-ack
   exit 1
 fi
 # --- session-iteration-stamp:end ---
-if [ -n "$CURRENT_WISP" ]; then
-  gc bd mol burn "$CURRENT_WISP" --force
-else
-  echo "ERROR: could not resolve the current refinery wisp; not burning. The patrol loop cannot advance — this wisp leaks and no successor runs."
-  gc runtime drain-ack
-  exit 1
-fi
+gc bd mol burn "$CURRENT_WISP" --force
 ```
 Otherwise close this step and proceed to rebase, whatever the verdicts. `stack` takes the batch as the block
 left it.
@@ -914,7 +909,12 @@ Target: $TARGET"
   # bead must not end the merge lane.
   CURRENT_WISP=${GC_BEAD_ID:-}
   if [ -z "$CURRENT_WISP" ]; then
-    CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
+    CURRENT_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
+  fi
+  if [ -z "$CURRENT_WISP" ]; then
+    echo "Could not resolve the current refinery wisp; not pouring a successor."
+    gc runtime drain-ack
+    exit 1
   fi
   NEXT=$(gc bd mol wisp mol-refinery-patrol --root-only --var target_branch={{target_branch}} --var rig_name={{rig_name}} --var binding_prefix={{binding_prefix}} --json | jq -r '.new_epic_id // empty')
   if [ -z "$NEXT" ]; then
@@ -952,13 +952,7 @@ Target: $TARGET"
     exit 1
   fi
   # --- session-iteration-stamp:end ---
-  if [ -n "$CURRENT_WISP" ]; then
-    gc bd mol burn "$CURRENT_WISP" --force
-  else
-    echo "Could not resolve current wisp; not burning."
-    gc runtime drain-ack
-    exit 1
-  fi
+  gc bd mol burn "$CURRENT_WISP" --force
   gc runtime drain-ack
   exit 1
 fi
@@ -1436,13 +1430,7 @@ fi
        exit 1
      fi
      # --- session-iteration-stamp:end ---
-     if [ -n "$CURRENT_WISP" ]; then
-       gc bd mol burn "$CURRENT_WISP" --force
-     else
-       echo "ERROR: could not resolve the current refinery wisp; not burning. The patrol loop cannot advance — this wisp leaks and no successor runs."
-       gc runtime drain-ack
-       exit 1
-     fi
+     gc bd mol burn "$CURRENT_WISP" --force
      # --- handle-failures-pour:end ---
      ```
    - Close this step after the current wisp is burned.
@@ -1502,7 +1490,7 @@ fi
      at its exit 1, and to every red when it printed `known-red did not run in
      step 0`.
    - Check for duplicates FIRST, and run the whole block — the check has to
-     fail closed. `gc bd list` has no `--search` flag; it exits non-zero with
+     fail closed. The list verb has no search flag; it exits non-zero with
      `unknown flag: --search`, which piped to jq yields empty output that reads
      exactly like "no duplicate exists". That is how one pre-existing failure
      becomes ten identical open bug beads. `gc bd search` is the verb that
@@ -1665,7 +1653,7 @@ case "$MP_STATUS" in
     [ "$POUR_TARGET" = "<none>" ] && POUR_TARGET=""
     CURRENT_WISP=${GC_BEAD_ID:-}
     if [ -z "$CURRENT_WISP" ]; then
-      CURRENT_WISP=$(gc bd list --assignee="$GC_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '.[0].id // empty')
+      CURRENT_WISP=$(gc bd list --assignee="${GC_AGENT:?}" --status=open,in_progress --type=molecule --include-infra --limit=0 --json | jq -r '[.[] | select(.title == "mol-refinery-patrol" and .ephemeral == true)] | sort_by(.created_at, .id) | last | .id // empty')
     fi
     if [ -z "$CURRENT_WISP" ]; then
       echo "ERROR: could not resolve the current refinery wisp; not burning. The patrol loop cannot advance — this wisp leaks and no successor runs."
@@ -1703,6 +1691,8 @@ case "$MP_STATUS" in
     fi
     if ! gc bd update "$NEXT" "$@"; then
       echo "Could not assign next refinery wisp; not burning."
+      # Unassigned, no assignee-scoped query can ever find it again: reclaim it by id.
+      gc bd mol burn "$NEXT" --force || echo "Could not burn the unassigned refinery wisp $NEXT; burn it by hand."
       gc runtime drain-ack
       exit 1
     fi

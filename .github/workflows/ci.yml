@@ -121,9 +121,10 @@ jobs:
       # report-only (continue-on-error) because it tracks an unpinned gc.
       # GC_BIN comes from the Install Gas City step above (release archive).
       #
-      # Upstream's runtime-herdr-core jobs are dropped in this fork: they need
-      # setup-python (3.9/3.12/3.14), which the self-hosted runner cannot load
-      # (gcp-gtux). That pack's unit tests still run in the pytest set above.
+      # Upstream's runtime-herdr-core jobs (and its live workflow) are dropped
+      # in this fork: they need setup-python, hosted runners and a source build
+      # of gc, none of which the self-hosted runner allows. The pack's unit
+      # tests still run, in scripts/pytest-ci.sh.
       - name: Run runtime-cloudflare RPP conformance
         working-directory: runtime-cloudflare
         continue-on-error: true

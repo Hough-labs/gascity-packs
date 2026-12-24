@@ -154,6 +154,13 @@ make check-patches REV=<commit-ish>
    `git am --abort` and reset to the PRE-upgrade tip, not to `BASELINE`: the
    reset left `integration` at bare upstream and the script's tmpdir copy of
    `patches/` is already gone.
+   When a file conflicts at many stops (the refinery formula did, 20 times, at
+   the d2eca325 upgrade), do not hand-resolve every stop. Replay preferring the
+   patch side, resolve the final tree once from a real three-way merge
+   (`git merge --no-commit <new-baseline>` on the old tip), and land the
+   difference as one reconcile commit. The merge also cross-checks the replay.
+   Every commit is GPG-signed at about a second each, so run the replay in the
+   background and never under a timeout: a kill mid-pick loses the commit message.
 5. **When upstream already fixed what a patch fixes, drop the patch.** A patch
    that only conflicts is adapted; a patch whose defect upstream fixed is
    skipped (`git am --skip`) or removed from history afterwards, never

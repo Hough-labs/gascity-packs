@@ -84,7 +84,9 @@ edit_bead() {
 # verb; the fixture is that rig's.
 if [ "${1:-}" = bd ] && [ "${2:-}" = --rig ]; then
     [ "${3:-}" = "$GC_STUB_RIG" ] || unexpected
-    set -- bd "${@:4}"
+    verb=$1
+    shift 3
+    set -- "$verb" "$@"
 fi
 case "${1:-}" in
 bd)

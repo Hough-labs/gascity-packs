@@ -87,3 +87,41 @@ def test_python_pack_tests_run_through_one_script() -> None:
     assert "python3 -m pytest tests contributing-to-gascity/tests" in script.read_text(
         encoding="utf-8"
     ), "scripts/pytest-ci.sh no longer holds the pytest list"
+
+
+def test_runtime_herdr_core_is_in_the_lint_loop() -> None:
+    workflow = yaml.safe_load(
+        REPO_ROOT.joinpath(".github", "workflows", "ci.yml").read_text(encoding="utf-8")
+    )
+    steps = {step.get("name"): step for step in workflow["jobs"]["check"]["steps"]}
+    loop = steps["Lint and exercise shared role prompt composition"]["run"]
+    packs = loop.split("for pack in", 1)[1].split("; do", 1)[0].replace("\\", " ").split()
+    assert "runtime-herdr-core" in packs, f"gc lint loop: {packs}"
+
+
+# --- runtime-herdr-core live tier -------------------------------------------------
+
+def _refusal_env(tmp_path: Path) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in {"GITHUB_ACTIONS", "GC_HC_LIVE_THROWAWAY_HOST"}}
+    env["HOME"] = str(tmp_path)
+    return env
+
+
+LIVE_DIR = REPO_ROOT / "runtime-herdr-core" / "tests" / "live"
+
+
+def test_live_tier_refuses_outside_ci(tmp_path: Path) -> None:
+    env = _refusal_env(tmp_path)
+    fetched = subprocess.run(
+        [sys.executable, str(LIVE_DIR / "fetch_hc.py"), str(tmp_path / "hc")],
+        env=env, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert fetched.returncode == 2 and "refuses to run" in fetched.stderr, fetched.stderr
+    assert not (tmp_path / "hc").exists()
+    env["GC_HC_LIVE"] = "1"
+    suites = subprocess.run(
+        [sys.executable, "-m", "pytest", str(LIVE_DIR), "-q", "-p", "no:cacheprovider"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert suites.returncode == 2, suites.stdout + suites.stderr
+    assert "refuses to run" in suites.stdout + suites.stderr
